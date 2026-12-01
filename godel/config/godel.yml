@@ -4,6 +4,11 @@ plugins:
   plugins:
     - locator:
         id: com.palantir.godel-mod-plugin:mod-plugin:1.65.0
+        checksums:
+          darwin-amd64: ac306550c80ae85557dba51442a39c7af61383785f58f8a24aaa2ec305274712
+          darwin-arm64: aa3563a262dc6bce289e5fe7b4139df3f92cff673a07a67fe36c6275b72a7fbf
+          linux-amd64: 85310d211554818bafac2a2be7482e630744039373767444340f615161b428ee
+          linux-arm64: 155e5bf7762219f96858c8ab7d35471313a4f084a0df219479b88a5f069f0400
 environment:
   GO111MODULE: "on"
 exclude:
