@@ -3,12 +3,7 @@ plugins:
     - https://github.com/{{index GroupParts 1}}/{{index GroupParts 2}}/releases/download/v{{Version}}/{{Product}}-{{Version}}-{{OS}}-{{Arch}}.tgz
   plugins:
     - locator:
-        id: com.palantir.godel-mod-plugin:mod-plugin:1.64.0
-        checksums:
-          darwin-amd64: ec76ca09f4735af522f035fb0f5213c38d1598977f6b92c7b7fa8437f4694e88
-          darwin-arm64: 1fc0ed18b6fbf19b11d0fdc317964b5f5254962f1cfa35c2487ed17b573dee4b
-          linux-amd64: 15af4ded0c9af8e11cf2b22e94943116adf23701d0a214f84e653aabb685a65c
-          linux-arm64: 70564921148068d0a326388e82fe1438b984ee906b70589bd1e321f77e0bd076
+        id: com.palantir.godel-mod-plugin:mod-plugin:1.65.0
 environment:
   GO111MODULE: "on"
 exclude:
