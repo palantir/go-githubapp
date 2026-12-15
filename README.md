@@ -389,23 +389,19 @@ if !config.IsUndefined() {
 }
 ```
 
-The default `off` mode uses the original reader. `coalesce` shares only ongoing
-reads; callers can independently cancel their wait. A shared read has a one-minute
-deadline and is canceled on shutdown. `serve` also retains successful files
-for a fixed lifetime from completion. Missing files and errors are not retained.
-An unexpired value can hide edits, deletions and access changes. The underlying
-HTTP client's revalidation policy still applies on every miss.
+- `off` (default): Read files without sharing or caching.
+- `coalesce`: Share in-flight reads. Callers can stop waiting independently.
+  Shared reads time out after one minute or stop on shutdown.
+- `serve`: Also cache successful reads for a fixed TTL. Edits, deletions and
+  access changes may not be visible until expiry.
 
-In `serve` mode, `FileReadCacheConfig.MaxEntries` and `MaxSize` limit the number
-of files and total decoded bytes per cache. Zero-valued Go fields default to
-512 entries and 8 MiB. In YAML, omit either field for its default or specify
-positive values, for example `max_entries: 1024` and `max_size: "32MB"`.
-The cache evicts least recently used files until both limits are met. A file
-larger than the byte limit is returned without caching or evicting other files.
+In `serve` mode, `MaxEntries` and `MaxSize` default to 512 files and 8 MiB of
+decoded content per cache. The cache evicts least recently used files first
+and returns oversized files without caching them. In YAML, omit `max_entries`
+and `max_size` for defaults or set positive values.
 
-The `config_reads` metrics report fetches, joins, hits, bypasses, evictions and
-resident bytes. Hits and joins avoid separate file fetches. These are not HTTP
-request counts: metadata, retries and HTTP revalidation still matter.
+`config_reads` tracks file reads, not HTTP requests. Each hit or join avoids
+a separate fetch.
 
 ## OAuth2
 
