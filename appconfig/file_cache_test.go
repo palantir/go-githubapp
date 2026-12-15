@@ -34,6 +34,7 @@ import (
 	"github.com/gregjones/httpcache"
 	"github.com/palantir/go-githubapp/githubapp"
 	"github.com/rcrowley/go-metrics"
+	"go.yaml.in/yaml/v4"
 )
 
 type fileTransport func(*http.Request) (*http.Response, error)
@@ -58,20 +59,63 @@ func contents(req *http.Request, value string) (*http.Response, error) {
 
 func testFileCache(test *testing.T, mode string) *FileReadCache {
 	test.Helper()
-	cache, err := NewFileReadCache(FileReadCacheConfig{Mode: mode, TTL: 5 * time.Second}, time.Minute, metrics.NewRegistry())
+	return newTestCache(test, FileReadCacheConfig{Mode: mode, TTL: 5 * time.Second})
+}
+
+func newTestCache(test *testing.T, cfg FileReadCacheConfig) *FileReadCache {
+	test.Helper()
+	cache, err := NewFileReadCache(cfg, time.Minute, metrics.NewRegistry())
 	if err != nil {
 		test.Fatal(err)
 	}
-	if cache != nil {
-		test.Cleanup(cache.Close)
-	}
+	test.Cleanup(cache.Close)
 	return cache
+}
+
+func checkCount(test *testing.T, name string, got, want int64) {
+	test.Helper()
+	if got != want {
+		test.Errorf("%s: got %d, want %d", name, got, want)
+	}
+}
+
+func checkFile(test *testing.T, loader *Loader, client *github.Client, ref, want string) Config {
+	test.Helper()
+	config, err := loader.LoadConfig(test.Context(), client, "org", "repo", ref)
+	if err != nil || string(config.Content) != want {
+		test.Fatalf("read %q: got %q, %v; want %q", ref, config.Content, err, want)
+	}
+	return config
+}
+
+func TestFileReadCacheConfig(test *testing.T) {
+	var config FileReadCacheConfig
+	input := []byte("mode: serve\nttl: 5s\nmax_entries: 16\nmax_size: 2MB")
+	if err := yaml.Load(input, &config, yaml.WithV2Defaults(), yaml.WithKnownFields()); err != nil {
+		test.Fatal(err)
+	}
+	want := FileReadCacheConfig{Mode: "serve", TTL: 5 * time.Second, MaxEntries: 16, MaxSize: 2 * datasize.MB}
+	if config != want {
+		test.Fatalf("got %+v, want %+v", config, want)
+	}
+	for _, invalid := range []string{
+		"mode: bad", "mode: serve", "ttl: 15", "ttl: 61s", "max_entries: 0", "max_entries: 1.5",
+		"max_size: invalid", "max_size: 8EB", "unknown: true",
+	} {
+		test.Run(invalid, func(test *testing.T) {
+			var config FileReadCacheConfig
+			err := yaml.Load([]byte(invalid), &config, yaml.WithV2Defaults(), yaml.WithKnownFields())
+			if err == nil && config.Validate(time.Minute) == nil {
+				test.Fatalf("accepted invalid configuration %q", invalid)
+			}
+		})
+	}
 }
 
 func TestFileReadModes(test *testing.T) {
 	for _, scenario := range []struct {
 		mode         string
-		wantRequests int32
+		wantRequests int64
 		wantJoins    int64
 		wantHits     int64
 	}{
@@ -83,7 +127,10 @@ func TestFileReadModes(test *testing.T) {
 			synctest.Test(test, func(test *testing.T) {
 				cache := testFileCache(test, scenario.mode)
 				loader := NewInstallationLoader([]string{"file"}, cache)
-				var calls atomic.Int32
+				if loader.ServesCachedFiles() != (scenario.mode == "serve") || loader.Fresh().ServesCachedFiles() {
+					test.Fatal("unexpected cache serving mode")
+				}
+				var calls atomic.Int64
 				release := make(chan struct{})
 				client := fileClient(test, func(req *http.Request) (*http.Response, error) {
 					calls.Add(1)
@@ -105,19 +152,11 @@ func TestFileReadModes(test *testing.T) {
 				readers.Wait()
 				read()
 
-				if got := calls.Load(); got != scenario.wantRequests {
-					test.Errorf("HTTP requests: got %d, want %d", got, scenario.wantRequests)
-				}
+				checkCount(test, "HTTP requests", calls.Load(), scenario.wantRequests)
 				if cache != nil {
-					if got := cache.fetches.Count(); got != int64(scenario.wantRequests) {
-						test.Errorf("fetches: got %d, want %d", got, scenario.wantRequests)
-					}
-					if got := cache.joins.Count(); got != scenario.wantJoins {
-						test.Errorf("joins: got %d, want %d", got, scenario.wantJoins)
-					}
-					if got := cache.hits.Count(); got != scenario.wantHits {
-						test.Errorf("hits: got %d, want %d", got, scenario.wantHits)
-					}
+					checkCount(test, "fetches", cache.fetches.Count(), scenario.wantRequests)
+					checkCount(test, "joins", cache.joins.Count(), scenario.wantJoins)
+					checkCount(test, "hits", cache.hits.Count(), scenario.wantHits)
 				}
 			})
 		})
@@ -127,7 +166,7 @@ func TestFileReadModes(test *testing.T) {
 func TestFileReadCancellation(test *testing.T) {
 	synctest.Test(test, func(test *testing.T) {
 		loader := NewInstallationLoader([]string{"file"}, testFileCache(test, "coalesce"))
-		var calls atomic.Int32
+		var calls atomic.Int64
 		release := make(chan struct{})
 		client := fileClient(test, func(req *http.Request) (*http.Response, error) {
 			calls.Add(1)
@@ -168,9 +207,7 @@ func TestFileReadCancellation(test *testing.T) {
 		if err := <-remaining; err != nil {
 			test.Fatal(err)
 		}
-		if got := calls.Load(); got != 1 {
-			test.Fatalf("got %d HTTP requests, want 1", got)
-		}
+		checkCount(test, "HTTP requests", calls.Load(), 1)
 	})
 }
 
@@ -179,7 +216,7 @@ func TestFileReadKeyIsolation(test *testing.T) {
 		name                   string
 		owner, repo, ref, path string
 		newClient              bool
-		wantRequests           int32
+		wantRequests           int64
 	}{
 		{"same key", "org", "repo", "main", "file", false, 1},
 		{"client", "org", "repo", "main", "file", true, 2},
@@ -192,16 +229,13 @@ func TestFileReadKeyIsolation(test *testing.T) {
 	} {
 		test.Run(scenario.name, func(test *testing.T) {
 			cache := testFileCache(test, "serve")
-			var calls atomic.Int32
+			var calls atomic.Int64
 			transport := func(req *http.Request) (*http.Response, error) {
 				return contents(req, fmt.Sprint(calls.Add(1)))
 			}
 			client := fileClient(test, transport)
 			original := NewInstallationLoader([]string{"file"}, cache)
-			first, err := original.LoadConfig(test.Context(), client, "org", "repo", "main")
-			if err != nil || string(first.Content) != "1" {
-				test.Fatalf("initial read: got %q, %v", first.Content, err)
-			}
+			first := checkFile(test, original, client, "main", "1")
 			first.Content[0] = 'x'
 			if scenario.newClient {
 				client = fileClient(test, transport)
@@ -226,20 +260,13 @@ func TestFileReadBypass(test *testing.T) {
 	} {
 		test.Run(scenario.name, func(test *testing.T) {
 			loader := NewInstallationLoader([]string{"file"}, testFileCache(test, "serve"))
-			var calls atomic.Int32
+			var calls atomic.Int64
 			client := fileClient(test, func(req *http.Request) (*http.Response, error) {
 				return contents(req, fmt.Sprint(calls.Add(1)))
 			})
-			read := func(reader *Loader, want string) {
-				test.Helper()
-				config, err := reader.LoadConfig(test.Context(), client, "org", "repo", "main")
-				if err != nil || string(config.Content) != want {
-					test.Fatalf("got %q, %v; want %q", config.Content, err, want)
-				}
-			}
-			read(loader, "1")
-			read(scenario.reader(loader), "2")
-			read(loader, scenario.wantAfter)
+			checkFile(test, loader, client, "main", "1")
+			checkFile(test, scenario.reader(loader), client, "main", "2")
+			checkFile(test, loader, client, "main", scenario.wantAfter)
 		})
 	}
 }
@@ -248,7 +275,7 @@ func TestFreshReadFencesEarlierFlight(test *testing.T) {
 	cache := testFileCache(test, "serve")
 	loader := NewInstallationLoader([]string{"file"}, cache)
 	started, release := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
+	var calls atomic.Int64
 	client := fileClient(test, func(req *http.Request) (*http.Response, error) {
 		if calls.Add(1) == 1 {
 			close(started)
@@ -309,7 +336,7 @@ func TestFileReadAdmission(test *testing.T) {
 		wantExists   bool
 		wantErr      bool
 		wantNext     string
-		wantRequests int32
+		wantRequests int64
 	}{
 		{name: "empty file", status: http.StatusOK, wantExists: true, wantRequests: 1},
 		{name: "missing file", status: http.StatusNotFound, wantNext: "fixed", wantRequests: 2},
@@ -319,7 +346,7 @@ func TestFileReadAdmission(test *testing.T) {
 	} {
 		test.Run(scenario.name, func(test *testing.T) {
 			loader := NewInstallationLoader([]string{"file"}, testFileCache(test, "serve"))
-			var calls atomic.Int32
+			var calls atomic.Int64
 			client := fileClient(test, func(req *http.Request) (*http.Response, error) {
 				if calls.Add(1) > 1 {
 					return contents(req, "fixed")
@@ -340,65 +367,32 @@ func TestFileReadAdmission(test *testing.T) {
 			if err != nil || !exists || string(content) != scenario.wantNext {
 				test.Fatalf("second read: got %q, exists=%t, err=%v; want %q", content, exists, err, scenario.wantNext)
 			}
-			if got := calls.Load(); got != scenario.wantRequests {
-				test.Errorf("HTTP requests: got %d, want %d", got, scenario.wantRequests)
-			}
+			checkCount(test, "HTTP requests", calls.Load(), scenario.wantRequests)
 		})
 	}
 }
 
-func TestFileReadBounds(test *testing.T) {
-	const (
-		maxEntries = 512
-		maxBytes   = 8 << 20
-	)
-	for _, scenario := range []struct {
-		name          string
-		size          int
-		wantEntries   int
-		wantBytes     int
-		wantEvictions int64
-	}{
-		{"entry limit", 1, maxEntries, maxEntries, 1},
-		{"exact byte limit", maxBytes, 1, maxBytes, maxEntries},
-		{"oversized file", maxBytes + 1, maxEntries, maxEntries, 0},
-	} {
-		test.Run(scenario.name, func(test *testing.T) {
-			cache := testFileCache(test, "serve")
-			add := func(path string, size int) {
-				key := fileKey{path: path}
-				file := &cachedFile{content: make([]byte, size), expires: time.Now().Add(time.Minute)}
-				cache.pending[key] = file
-				cache.finish(key, file)
-			}
-			for index := range maxEntries {
-				add(strconv.Itoa(index), 1)
-			}
-			cache.entries.Get(fileKey{path: "0"})
-			add("next", scenario.size)
-			if got := cache.entries.Len(); got != scenario.wantEntries {
-				test.Errorf("entries: got %d, want %d", got, scenario.wantEntries)
-			}
-			if cache.bytes != scenario.wantBytes || cache.resident.Value() != int64(scenario.wantBytes) {
-				test.Errorf("bytes: got %d, gauge %d, want %d", cache.bytes, cache.resident.Value(), scenario.wantBytes)
-			}
-			if got := cache.evictions.Count(); got != scenario.wantEvictions {
-				test.Errorf("evictions: got %d, want %d", got, scenario.wantEvictions)
-			}
-			if cache.entries.Contains(fileKey{path: "next"}) != (scenario.size <= maxBytes) {
-				test.Errorf("unexpected admission for %d-byte file", scenario.size)
-			}
-			if scenario.wantEvictions > 0 && cache.entries.Contains(fileKey{path: "1"}) {
-				test.Error("least recently used file was not evicted")
-			}
-		})
+func TestFileReadDefaults(test *testing.T) {
+	cache := testFileCache(test, "serve")
+	checkCount(test, "default byte limit", int64(cache.maxBytes), 8<<20)
+	loader := NewInstallationLoader([]string{"file"}, cache, WithRemoteRefParser(nil))
+	client := fileClient(test, func(req *http.Request) (*http.Response, error) {
+		return contents(req, "x")
+	})
+	for index := range 512 {
+		checkFile(test, loader, client, strconv.Itoa(index), "x")
 	}
+	checkCount(test, "evictions at capacity", cache.evictions.Count(), 0)
+	checkFile(test, loader, client, "next", "x")
+	checkCount(test, "evictions after overflow", cache.evictions.Count(), 1)
+	checkCount(test, "entries", int64(cache.entries.Len()), 512)
+	checkCount(test, "resident bytes", cache.resident.Value(), 512)
 }
 
 func TestConfiguredFileReadBounds(test *testing.T) {
 	type read struct {
 		ref          string
-		wantRequests int32
+		wantRequests int64
 	}
 	lru := []read{{"one", 1}, {"two", 2}, {"one", 2}, {"new", 3}, {"one", 3}, {"two", 4}}
 	for _, scenario := range []struct {
@@ -427,36 +421,22 @@ func TestConfiguredFileReadBounds(test *testing.T) {
 		},
 	} {
 		test.Run(scenario.name, func(test *testing.T) {
-			cfg := FileReadCacheConfig{
+			cache := newTestCache(test, FileReadCacheConfig{
 				Mode: "serve", TTL: time.Minute,
 				MaxEntries: scenario.maxEntries, MaxSize: scenario.maxSize,
-			}
-			cache, err := NewFileReadCache(cfg, time.Minute, metrics.NewRegistry())
-			if err != nil {
-				test.Fatal(err)
-			}
-			test.Cleanup(cache.Close)
+			})
 			loader := NewInstallationLoader([]string{"file"}, cache, WithRemoteRefParser(nil))
-			var calls atomic.Int32
+			var calls atomic.Int64
 			client := fileClient(test, func(req *http.Request) (*http.Response, error) {
 				calls.Add(1)
 				return contents(req, req.URL.Query().Get("ref"))
 			})
 			for index, step := range scenario.reads {
-				config, err := loader.LoadConfig(test.Context(), client, "org", "repo", step.ref)
-				if err != nil || string(config.Content) != step.ref {
-					test.Fatalf("read %d (%q): got %q, %v", index+1, step.ref, config.Content, err)
-				}
-				if got := calls.Load(); got != step.wantRequests {
-					test.Fatalf("read %d (%q): got %d HTTP requests, want %d", index+1, step.ref, got, step.wantRequests)
-				}
+				checkFile(test, loader, client, step.ref, step.ref)
+				checkCount(test, fmt.Sprintf("read %d (%q) HTTP requests", index+1, step.ref), calls.Load(), step.wantRequests)
 			}
-			if got := cache.evictions.Count(); got != scenario.wantEvictions {
-				test.Errorf("evictions: got %d, want %d", got, scenario.wantEvictions)
-			}
-			if got := cache.resident.Value(); got != scenario.wantBytes {
-				test.Errorf("resident bytes: got %d, want %d", got, scenario.wantBytes)
-			}
+			checkCount(test, "evictions", cache.evictions.Count(), scenario.wantEvictions)
+			checkCount(test, "resident bytes", cache.resident.Value(), scenario.wantBytes)
 		})
 	}
 }
@@ -466,7 +446,7 @@ func TestSharedReadPanicReachesCallersAndAllowsRetry(test *testing.T) {
 		loader := NewInstallationLoader([]string{"file"}, testFileCache(test, "serve"))
 		release := make(chan struct{})
 		failure := errors.New("read failed")
-		var calls atomic.Int32
+		var calls atomic.Int64
 		client := fileClient(test, func(req *http.Request) (*http.Response, error) {
 			if calls.Add(1) == 1 {
 				<-release
@@ -488,10 +468,8 @@ func TestSharedReadPanicReachesCallersAndAllowsRetry(test *testing.T) {
 				test.Fatalf("got panic %v, want %v", got, failure)
 			}
 		}
-		config, err := loader.LoadConfig(test.Context(), client, "org", "repo", "main")
-		if err != nil || string(config.Content) != "ok" || calls.Load() != 2 {
-			test.Fatalf("retry: got %q, %v, %d requests", config.Content, err, calls.Load())
-		}
+		checkFile(test, loader, client, "main", "ok")
+		checkCount(test, "HTTP requests after retry", calls.Load(), 2)
 	})
 }
 
@@ -517,11 +495,7 @@ func TestCachedOwnerDefaultDoesNotHideNewLocalFile(test *testing.T) {
 	})
 	loader := NewInstallationLoader([]string{".github/file"}, cache)
 	for _, want := range []string{"default", "default", "override"} {
-		ctx := test.Context()
-		config, err := loader.LoadConfig(ctx, client, "org", "repo", "main")
-		if err != nil || string(config.Content) != want {
-			test.Fatalf("got %+v, %v; want %s", config, err, want)
-		}
+		checkFile(test, loader, client, "main", want)
 	}
 	if locals != 3 || metadata != 2 || defaults != 1 {
 		test.Fatalf("got %d local checks, %d metadata requests, %d default reads", locals, metadata, defaults)
@@ -543,7 +517,7 @@ func TestExpiryRevalidatesOverHTTP(test *testing.T) {
 			synctest.Test(test, func(test *testing.T) {
 				loader := NewInstallationLoader([]string{"file"}, testFileCache(test, "serve"))
 				transport := httpcache.NewMemoryCacheTransport()
-				var calls atomic.Int32
+				var calls atomic.Int64
 				transport.Transport = fileTransport(func(req *http.Request) (*http.Response, error) {
 					if calls.Add(1) == 1 {
 						response, err := contents(req, "original")
@@ -560,12 +534,10 @@ func TestExpiryRevalidatesOverHTTP(test *testing.T) {
 					return contents(req, "updated")
 				})
 				client := fileClient(test, transport.RoundTrip)
-				read := func(want string, wantRequests int32) Config {
+				read := func(want string, wantRequests int64) Config {
 					test.Helper()
-					config, err := loader.LoadConfig(test.Context(), client, "org", "repo", "main")
-					if err != nil || string(config.Content) != want || calls.Load() != wantRequests {
-						test.Fatalf("got %q, %v, %d requests; want %q, %d requests", config.Content, err, calls.Load(), want, wantRequests)
-					}
+					config := checkFile(test, loader, client, "main", want)
+					checkCount(test, "HTTP requests", calls.Load(), wantRequests)
 					return config
 				}
 				first := read("original", 1)
@@ -584,7 +556,7 @@ func TestExpiryRevalidatesOverHTTP(test *testing.T) {
 
 func TestCachedRemoteUsesEffectiveClient(test *testing.T) {
 	cache := testFileCache(test, "serve")
-	var calls atomic.Int32
+	var calls atomic.Int64
 	transport := func(req *http.Request) (*http.Response, error) {
 		calls.Add(1)
 		if strings.HasPrefix(req.URL.Path, "/repos/remote/") {
