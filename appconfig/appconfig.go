@@ -67,6 +67,7 @@ type Config struct {
 	Source   string
 	Path     string
 	IsRemote bool
+	files    []fileRef
 }
 
 // IsUndefined returns true if the Config's content is empty and there is no
@@ -85,6 +86,8 @@ type Loader struct {
 
 	clientCreator githubapp.ClientCreator
 	installations githubapp.InstallationsService
+	fileReads     *FileReadCache
+	fresh         bool
 }
 
 // NewLoader creates a Loader that loads configuration from paths.
@@ -127,7 +130,7 @@ func (ld *Loader) LoadConfig(ctx context.Context, client *github.Client, owner, 
 		c.Path = p
 
 		logger.Debug().Msgf("Trying configuration at %s in %s", c.Path, c.Source)
-		content, exists, err := getFileContents(ctx, client, owner, repo, ref, p)
+		content, exists, err := ld.readFile(ctx, client, owner, repo, ref, p, &c)
 		if err != nil {
 			return c, err
 		}
@@ -211,7 +214,7 @@ func (ld *Loader) loadRemoteConfig(ctx context.Context, client *github.Client, s
 	c.Source = fmt.Sprintf("%s@%s", c.Source, ref)
 
 	logger.Debug().Msgf("Trying remote configuration at %s in %s", c.Path, c.Source)
-	content, exists, err := getFileContents(ctx, client, owner, repo, ref, c.Path)
+	content, exists, err := ld.readFile(ctx, client, owner, repo, ref, c.Path, &c)
 	if err != nil {
 		return c, err
 	}
@@ -249,7 +252,7 @@ func (ld *Loader) loadDefaultConfig(ctx context.Context, client *github.Client, 
 		c.Path = p
 
 		logger.Debug().Msgf("Trying default configuration at %s in %s", c.Path, c.Source)
-		content, exists, err := getFileContents(ctx, client, owner, r.GetName(), ref, p)
+		content, exists, err := ld.readFile(ctx, client, owner, r.GetName(), ref, p, &c)
 		if err != nil {
 			return c, err
 		}

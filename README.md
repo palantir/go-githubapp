@@ -348,6 +348,65 @@ c, err := loader.LoadRemoteRef(ctx, client, clientOwner, appconfig.RemoteRef{
 an earlier load returned a file owned by another organization. Using another
 owner's installation requires `appconfig.WithPrivateRemotes`.
 
+### Optional configuration file reads
+
+For installation-authenticated clients, create one cache per process and pass
+it to `NewInstallationLoader`. Keep using the uncached `NewLoader` for user or
+token clients. Reuse the same client for an installation. The loader does
+not share files across different client instances, API origins, repositories,
+refs or paths. Remote files use the client selected for the remote repository.
+
+```go
+cache, err := appconfig.NewFileReadCache(
+    appconfig.FileReadCacheConfig{Mode: "serve", TTL: 5 * time.Second},
+    30 * time.Second, registry,
+)
+if err != nil {
+    return err
+}
+server.RegisterOnShutdown(cache.Close)
+loader := appconfig.NewInstallationLoader(paths, cache)
+fresh := loader.Fresh()
+```
+
+Use the same loader for `LoadConfig` and any related `LoadRemoteRef` calls.
+For a manual refresh or pre-write check, use `fresh` for the entire resolution.
+It bypasses cached and in-flight reads and invalidates the touched files without
+warming them. If loading, parsing or resolving fails, call `Invalidate` on each
+returned config, including a parent if applicable. This will not remove newer fills.
+
+```go
+config, err := loader.LoadConfig(ctx, client, owner, repo, ref)
+if err != nil {
+    config.Invalidate()
+    return err
+}
+if !config.IsUndefined() {
+    if err := parse(config.Content); err != nil {
+        config.Invalidate()
+        return err
+    }
+}
+```
+
+The default `off` mode uses the original reader. `coalesce` shares only ongoing
+reads; callers can independently cancel their wait. A shared read has a one-minute
+deadline and is canceled on shutdown. `serve` also retains successful files
+for a fixed lifetime from completion. Missing files and errors are not retained.
+An unexpired value can hide edits, deletions and access changes. The underlying
+HTTP client's revalidation policy still applies on every miss.
+
+In `serve` mode, `FileReadCacheConfig.MaxEntries` and `MaxSize` limit the number
+of files and total decoded bytes per cache. Zero-valued Go fields default to
+512 entries and 8 MiB. In YAML, omit either field for its default or specify
+positive values, for example `max_entries: 1024` and `max_size: "32MB"`.
+The cache evicts least recently used files until both limits are met. A file
+larger than the byte limit is returned without caching or evicting other files.
+
+The `config_reads` metrics report fetches, joins, hits, bypasses, evictions and
+resident bytes. Hits and joins avoid separate file fetches. These are not HTTP
+request counts: metadata, retries and HTTP revalidation still matter.
+
 ## OAuth2
 
 The `oauth2` package provides an `http.Handler` implementation that simplifies
