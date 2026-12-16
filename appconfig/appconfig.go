@@ -321,7 +321,7 @@ func (ld *Loader) readFile(ctx context.Context, client *github.Client, owner, re
 		return nil, false, err
 	}
 
-	key := fmt.Sprintf("%p:%q:%q:%q:%q:%q", client, client.BaseURL(), owner, repo, ref, path)
+	key := fmt.Sprintf("%p:%p:%q:%q:%q:%q:%q", ld, client, client.BaseURL(), owner, repo, ref, path)
 	result := ld.sharedReads.DoChan(key, func() (value any, err error) {
 		defer func() {
 			if failure := recover(); failure != nil {

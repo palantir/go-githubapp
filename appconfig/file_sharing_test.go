@@ -136,17 +136,18 @@ func TestShareOverlappingReads(test *testing.T) {
 func TestSharedReadKey(test *testing.T) {
 	for _, scenario := range []struct {
 		name, owner, repo, ref, path string
-		newClient                    bool
+		newClient, copyLoader        bool
 		wantRequests                 int64
 	}{
-		{"same key", "org", "repo", "main", "file", false, 1},
-		{"client", "org", "repo", "main", "file", true, 2},
-		{"owner", "other", "repo", "main", "file", false, 2},
-		{"repository", "org", "other", "main", "file", false, 2},
-		{"full ref", "org", "repo", "refs/heads/main", "file", false, 2},
-		{"ref case", "org", "repo", "MAIN", "file", false, 2},
-		{"empty ref", "org", "repo", "", "file", false, 2},
-		{"path case", "org", "repo", "main", "FILE", false, 2},
+		{"same key", "org", "repo", "main", "file", false, false, 1},
+		{"loader copy", "org", "repo", "main", "file", false, true, 2},
+		{"client", "org", "repo", "main", "file", true, false, 2},
+		{"owner", "other", "repo", "main", "file", false, false, 2},
+		{"repository", "org", "other", "main", "file", false, false, 2},
+		{"full ref", "org", "repo", "refs/heads/main", "file", false, false, 2},
+		{"ref case", "org", "repo", "MAIN", "file", false, false, 2},
+		{"empty ref", "org", "repo", "", "file", false, false, 2},
+		{"path case", "org", "repo", "main", "FILE", false, false, 2},
 	} {
 		test.Run(scenario.name, func(test *testing.T) {
 			synctest.Test(test, func(test *testing.T) {
@@ -163,6 +164,10 @@ func TestSharedReadKey(test *testing.T) {
 				if scenario.newClient {
 					other = fileClient(test, transport)
 				}
+				otherLoader := loader
+				if scenario.copyLoader {
+					otherLoader = new(*loader)
+				}
 				go func() {
 					_, err := loader.LoadConfig(test.Context(), client, scenario.owner, scenario.repo, scenario.ref)
 					if err != nil {
@@ -172,7 +177,7 @@ func TestSharedReadKey(test *testing.T) {
 				synctest.Wait()
 				go func() {
 					remote := RemoteRef{Remote: "org/repo", Path: "file", Ref: "main"}
-					_, err := loader.LoadRemoteRef(test.Context(), other, "org", remote)
+					_, err := otherLoader.LoadRemoteRef(test.Context(), other, "org", remote)
 					if err != nil {
 						test.Error(err)
 					}
