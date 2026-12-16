@@ -211,6 +211,33 @@ baseHandler, err := githubapp.NewDefaultCachingClientCreator(
 )
 ```
 
+### Configuration file freshness
+
+To reuse configuration responses without relaxing revalidation for other reads,
+enable `githubapp.WithClientCaching(true, ...)` and opt in on the loader:
+
+```go
+loader := appconfig.NewLoader(paths, appconfig.WithFileCacheTTL(30*time.Second))
+config, err := loader.LoadConfig(ctx, client, owner, repo, ref)
+```
+
+The TTL is an upper bound, rounded down to whole seconds. The installation
+client can reuse an inline file response for the shorter of the TTL and
+GitHub's `max-age`. A missing or zero `max-age` requires revalidation.
+`no-cache` and `no-store` still apply. Omitting the option or setting a
+nonpositive TTL leaves the client's normal HTTP cache policy unchanged.
+
+Local, owner-default and remote files use the existing HTTP cache of the
+client that fetches them. Config entries have distinct keys per URL and TTL
+but share the cache's capacity and eviction policy. No second store is
+allocated. Errors, missing files, directories and failed decodes are not
+retained. Metadata requests and separate large-file downloads are unchanged.
+
+Edits and deletions may be invisible until expiry. Use `loader.Fresh()` for
+the whole resolution to bypass and refresh the corresponding config entries.
+This requires an installation client with HTTP caching enabled; arbitrary
+client transports continue to control their own caching.
+
 ## Metrics
 
 `go-githubapp` uses [rcrowley/go-metrics][] to provide metrics. Metrics are

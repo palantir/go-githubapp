@@ -28,6 +28,7 @@ import (
 
 	"github.com/google/go-github/v93/github"
 	"github.com/palantir/go-githubapp/githubapp"
+	"github.com/palantir/go-githubapp/internal/configcache"
 	"github.com/rs/zerolog"
 )
 
@@ -77,7 +78,8 @@ func (c Config) IsUndefined() bool {
 
 // Loader loads configuration for repositories.
 type Loader struct {
-	paths []string
+	paths      []string
+	filePolicy configcache.Policy
 
 	parser       RemoteRefParser
 	defaultRepo  string
@@ -117,6 +119,7 @@ func NewLoader(paths []string, opts ...Option) *Loader {
 // If error is non-nil, the Source and Path fields of the returned Config tell
 // which file LoadConfig was processing when it encountered the error.
 func (ld *Loader) LoadConfig(ctx context.Context, client *github.Client, owner, repo, ref string) (Config, error) {
+	ctx = ld.filePolicy.WithContext(ctx)
 	logger := zerolog.Ctx(ctx)
 
 	c := Config{
@@ -170,7 +173,7 @@ func (ld *Loader) LoadConfig(ctx context.Context, client *github.Client, owner, 
 // clientOwner is the owner of the installation for that client.
 // It determines whether WithPrivateRemotes selects a different installation.
 func (ld *Loader) LoadRemoteRef(ctx context.Context, client *github.Client, clientOwner string, remote RemoteRef) (Config, error) {
-	return ld.loadRemoteConfig(ctx, client, clientOwner, remote, Config{})
+	return ld.loadRemoteConfig(ld.filePolicy.WithContext(ctx), client, clientOwner, remote, Config{})
 }
 
 func (ld *Loader) loadRemoteConfig(ctx context.Context, client *github.Client, sourceOwner string, remote RemoteRef, c Config) (Config, error) {
@@ -310,7 +313,12 @@ func getFileContents(ctx context.Context, client *github.Client, owner, repo, re
 	// for files between 1MB and 100MB. It returns an error for files >100MB,
 	// but if an app has a configuration file that large, there are probably
 	// other issues...
-	file, _, _, err := client.Repositories.GetContents(ctx, owner, repo, path, &github.RepositoryContentGetOptions{
+	readCtx, read := configcache.Begin(ctx)
+	var cacheable bool
+	if read != nil {
+		defer func() { read.Finish(cacheable) }()
+	}
+	file, _, _, err := client.Repositories.GetContents(readCtx, owner, repo, path, &github.RepositoryContentGetOptions{
 		Ref: ref,
 	})
 	if err != nil {
@@ -328,6 +336,7 @@ func getFileContents(ctx context.Context, client *github.Client, owner, repo, re
 	// If decoding the content fails, ignore the error and try the download URL
 	// instead. The most likely error is if the file is larger than 1MB.
 	content, err := file.GetContent()
+	cacheable = err == nil
 	if err == nil {
 		return []byte(content), true, nil
 	}

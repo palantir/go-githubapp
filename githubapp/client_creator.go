@@ -26,6 +26,7 @@ import (
 	"github.com/bradleyfalzon/ghinstallation/v2"
 	"github.com/google/go-github/v93/github"
 	"github.com/gregjones/httpcache"
+	"github.com/palantir/go-githubapp/internal/configcache"
 	"github.com/shurcooL/githubv4"
 	"golang.org/x/oauth2"
 )
@@ -230,7 +231,7 @@ func (c *clientCreator) NewInstallationClient(installationID int64) (*github.Cli
 
 	middleware := []ClientMiddleware{installation}
 	if c.cacheFunc != nil {
-		middleware = append(middleware, cache(c.cacheFunc), cacheControl(c.alwaysValidate))
+		middleware = append(middleware, c.installationCache)
 	}
 
 	client, err := c.newClient(base, middleware, fmt.Sprintf("installation: %d", installationID), installationID)
@@ -379,13 +380,22 @@ func newInstallation(integrationID, installationID int64, privKeyBytes []byte, v
 	return installation, &transportError
 }
 
+func (c *clientCreator) installationCache(next http.RoundTripper) http.RoundTripper {
+	standard := cachedTransport(c.cacheFunc(), cacheControl(c.alwaysValidate)(next))
+	return configcache.NewTransport(standard, next)
+}
+
 func cache(cacheFunc func() httpcache.Cache) ClientMiddleware {
 	return func(next http.RoundTripper) http.RoundTripper {
-		return &httpcache.Transport{
-			Transport:           noStoreServerErrors(next),
-			Cache:               cacheFunc(),
-			MarkCachedResponses: true,
-		}
+		return cachedTransport(cacheFunc(), next)
+	}
+}
+
+func cachedTransport(store httpcache.Cache, next http.RoundTripper) *httpcache.Transport {
+	return &httpcache.Transport{
+		Transport:           noStoreServerErrors(next),
+		Cache:               store,
+		MarkCachedResponses: true,
 	}
 }
 
