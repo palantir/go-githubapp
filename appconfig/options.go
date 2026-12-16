@@ -16,9 +16,16 @@ package appconfig
 
 import (
 	"github.com/palantir/go-githubapp/githubapp"
+	"golang.org/x/sync/singleflight"
 )
 
 type Option func(*Loader)
+
+func WithSharedFileReads() Option {
+	return func(loader *Loader) {
+		loader.sharedReads = new(singleflight.Group)
+	}
+}
 
 // WithRemoteRefParser sets the parser for encoded RemoteRefs. The default
 // parser uses YAML. Set a nil parser to disable automatic remote references in

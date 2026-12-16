@@ -19,16 +19,19 @@
 package appconfig
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/google/go-github/v93/github"
 	"github.com/palantir/go-githubapp/githubapp"
 	"github.com/rs/zerolog"
+	"golang.org/x/sync/singleflight"
 )
 
 // RemoteRefParser attempts to parse a RemoteRef from bytes. The parser should
@@ -85,6 +88,7 @@ type Loader struct {
 
 	clientCreator githubapp.ClientCreator
 	installations githubapp.InstallationsService
+	sharedReads   *singleflight.Group
 }
 
 // NewLoader creates a Loader that loads configuration from paths.
@@ -127,7 +131,7 @@ func (ld *Loader) LoadConfig(ctx context.Context, client *github.Client, owner, 
 		c.Path = p
 
 		logger.Debug().Msgf("Trying configuration at %s in %s", c.Path, c.Source)
-		content, exists, err := getFileContents(ctx, client, owner, repo, ref, p)
+		content, exists, err := ld.readFile(ctx, client, owner, repo, ref, p)
 		if err != nil {
 			return c, err
 		}
@@ -211,7 +215,7 @@ func (ld *Loader) loadRemoteConfig(ctx context.Context, client *github.Client, s
 	c.Source = fmt.Sprintf("%s@%s", c.Source, ref)
 
 	logger.Debug().Msgf("Trying remote configuration at %s in %s", c.Path, c.Source)
-	content, exists, err := getFileContents(ctx, client, owner, repo, ref, c.Path)
+	content, exists, err := ld.readFile(ctx, client, owner, repo, ref, c.Path)
 	if err != nil {
 		return c, err
 	}
@@ -249,7 +253,7 @@ func (ld *Loader) loadDefaultConfig(ctx context.Context, client *github.Client, 
 		c.Path = p
 
 		logger.Debug().Msgf("Trying default configuration at %s in %s", c.Path, c.Source)
-		content, exists, err := getFileContents(ctx, client, owner, r.GetName(), ref, p)
+		content, exists, err := ld.readFile(ctx, client, owner, r.GetName(), ref, p)
 		if err != nil {
 			return c, err
 		}
@@ -301,6 +305,47 @@ func (ld *Loader) remoteClient(ctx context.Context, client *github.Client, sourc
 		return client
 	}
 	return remoteClient
+}
+
+type fileReadResult struct {
+	content    []byte
+	exists     bool
+	panicValue any
+}
+
+func (ld *Loader) readFile(ctx context.Context, client *github.Client, owner, repo, ref, path string) ([]byte, bool, error) {
+	if ld.sharedReads == nil {
+		return getFileContents(ctx, client, owner, repo, ref, path)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	key := fmt.Sprintf("%p:%q:%q:%q:%q:%q", client, client.BaseURL(), owner, repo, ref, path)
+	result := ld.sharedReads.DoChan(key, func() (value any, err error) {
+		defer func() {
+			if failure := recover(); failure != nil {
+				value = fileReadResult{panicValue: failure}
+			}
+		}()
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		content, exists, err := getFileContents(readCtx, client, owner, repo, ref, path)
+		return fileReadResult{content: content, exists: exists}, err
+	})
+	select {
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	case response := <-result:
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		read := response.Val.(fileReadResult)
+		if read.panicValue != nil {
+			panic(read.panicValue)
+		}
+		return bytes.Clone(read.content), read.exists, response.Err
+	}
 }
 
 // getFileContents returns the content of the file at path on ref in owner/repo
