@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,13 +95,17 @@ func TestFileReadCacheConfig(test *testing.T) {
 	if err := yaml.Load(input, &config, yaml.WithV2Defaults(), yaml.WithKnownFields()); err != nil {
 		test.Fatal(err)
 	}
-	want := FileReadCacheConfig{Mode: "serve", TTL: 5 * time.Second, MaxEntries: 16, MaxSize: 2 * datasize.MB}
-	if config != want {
+	want := FileReadCacheConfig{Mode: "serve", TTL: 5 * time.Second, MaxEntries: new(16), MaxSize: new(2 * datasize.MB)}
+	if !reflect.DeepEqual(config, want) {
 		test.Fatalf("got %+v, want %+v", config, want)
 	}
+	if err := config.Validate(time.Minute); err != nil {
+		test.Fatal(err)
+	}
 	for _, invalid := range []string{
-		"mode: bad", "mode: serve", "ttl: 15", "ttl: 61s", "max_entries: 0", "max_entries: 1.5",
-		"max_size: invalid", "max_size: 8EB", "unknown: true",
+		"mode: bad", "mode: serve", "ttl: 15", "ttl: 61s", "ttl: -1s",
+		"max_entries: -1", "max_entries: 0", "max_entries: 1.5",
+		"max_size: 0B", "max_size: invalid", "max_size: 8EB", "unknown: true",
 	} {
 		test.Run(invalid, func(test *testing.T) {
 			var config FileReadCacheConfig
@@ -127,9 +132,6 @@ func TestFileReadModes(test *testing.T) {
 			synctest.Test(test, func(test *testing.T) {
 				cache := testFileCache(test, scenario.mode)
 				loader := NewInstallationLoader([]string{"file"}, cache)
-				if loader.ServesCachedFiles() != (scenario.mode == "serve") || loader.Fresh().ServesCachedFiles() {
-					test.Fatal("unexpected cache serving mode")
-				}
 				var calls atomic.Int64
 				release := make(chan struct{})
 				client := fileClient(test, func(req *http.Request) (*http.Response, error) {
@@ -397,24 +399,24 @@ func TestConfiguredFileReadBounds(test *testing.T) {
 	lru := []read{{"one", 1}, {"two", 2}, {"one", 2}, {"new", 3}, {"one", 3}, {"two", 4}}
 	for _, scenario := range []struct {
 		name          string
-		maxEntries    int
-		maxSize       datasize.ByteSize
+		maxEntries    *int
+		maxSize       *datasize.ByteSize
 		reads         []read
 		wantEvictions int64
 		wantBytes     int64
 	}{
-		{name: "entry count", maxEntries: 2, reads: lru, wantEvictions: 2, wantBytes: 6},
-		{name: "content bytes", maxSize: 6, reads: lru, wantEvictions: 2, wantBytes: 6},
-		{name: "both limits", maxEntries: 2, maxSize: 6, reads: lru, wantEvictions: 2, wantBytes: 6},
+		{name: "entry count", maxEntries: new(2), reads: lru, wantEvictions: 2, wantBytes: 6},
+		{name: "content bytes", maxSize: new(6 * datasize.B), reads: lru, wantEvictions: 2, wantBytes: 6},
+		{name: "both limits", maxEntries: new(2), maxSize: new(6 * datasize.B), reads: lru, wantEvictions: 2, wantBytes: 6},
 		{
 			name:      "oversized file bypasses the cache",
-			maxSize:   6,
+			maxSize:   new(6 * datasize.B),
 			reads:     []read{{"one", 1}, {"two", 2}, {"oversized", 3}, {"oversized", 4}, {"one", 4}, {"two", 4}},
 			wantBytes: 6,
 		},
 		{
 			name:          "exact fit evicts both smaller files",
-			maxSize:       6,
+			maxSize:       new(6 * datasize.B),
 			reads:         []read{{"one", 1}, {"two", 2}, {"exact6", 3}, {"exact6", 3}},
 			wantEvictions: 2,
 			wantBytes:     6,

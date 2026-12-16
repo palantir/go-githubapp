@@ -16,12 +16,10 @@ package appconfig
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"sync"
 	"time"
 	"weak"
@@ -39,43 +37,10 @@ const (
 )
 
 type FileReadCacheConfig struct {
-	Mode       string            `yaml:"mode"`
-	TTL        time.Duration     `yaml:"ttl"`
-	MaxEntries int               `yaml:"max_entries,omitempty"`
-	MaxSize    datasize.ByteSize `yaml:"max_size,omitempty"`
-}
-
-func (cfg *FileReadCacheConfig) UnmarshalYAML(unmarshal func(any) error) error {
-	var raw struct {
-		Mode       string  `yaml:"mode"`
-		TTL        string  `yaml:"ttl"`
-		MaxEntries *string `yaml:"max_entries"`
-		MaxSize    *string `yaml:"max_size"`
-	}
-	if err := unmarshal(&raw); err != nil {
-		return err
-	}
-	*cfg = FileReadCacheConfig{Mode: raw.Mode}
-	if raw.TTL != "" {
-		ttl, err := time.ParseDuration(raw.TTL)
-		if err != nil {
-			return errors.New("cache.config_reads.ttl must be a duration such as 5s")
-		}
-		cfg.TTL = ttl
-	}
-	if raw.MaxEntries != nil {
-		count, err := strconv.Atoi(*raw.MaxEntries)
-		if err != nil || count <= 0 {
-			return errors.New("cache.config_reads.max_entries must be a positive integer")
-		}
-		cfg.MaxEntries = count
-	}
-	if raw.MaxSize != nil {
-		if err := cfg.MaxSize.UnmarshalText([]byte(*raw.MaxSize)); err != nil || cfg.MaxSize == 0 {
-			return errors.New("cache.config_reads.max_size must be a positive byte size such as 8MB")
-		}
-	}
-	return nil
+	Mode       string             `yaml:"mode"`
+	TTL        time.Duration      `yaml:"ttl"`
+	MaxEntries *int               `yaml:"max_entries,omitempty"`
+	MaxSize    *datasize.ByteSize `yaml:"max_size,omitempty"`
 }
 
 func (cfg FileReadCacheConfig) Validate(maxTTL time.Duration) error {
@@ -91,11 +56,11 @@ func (cfg FileReadCacheConfig) Validate(maxTTL time.Duration) error {
 	if cfg.TTL < 0 || cfg.TTL > maxTTL {
 		return fmt.Errorf("cache.config_reads.ttl must be between zero and %s", maxTTL)
 	}
-	if cfg.MaxEntries < 0 {
-		return errors.New("cache.config_reads.max_entries must not be negative")
+	if cfg.MaxEntries != nil && *cfg.MaxEntries <= 0 {
+		return errors.New("cache.config_reads.max_entries must be positive")
 	}
-	if cfg.MaxSize > math.MaxInt {
-		return errors.New("cache.config_reads.max_size exceeds the supported byte count")
+	if cfg.MaxSize != nil && (*cfg.MaxSize == 0 || *cfg.MaxSize > math.MaxInt) {
+		return fmt.Errorf("cache.config_reads.max_size must be between 1 and %d bytes", math.MaxInt)
 	}
 	return nil
 }
@@ -178,8 +143,15 @@ func NewFileReadCache(cfg FileReadCacheConfig, maxTTL time.Duration, registry me
 	}
 	if cfg.Mode == "serve" {
 		cache.ttl = cfg.TTL
-		cache.maxBytes = cmp.Or(int(cfg.MaxSize), defaultMaxFileBytes)
-		entries, err := simplelru.NewLRU(cmp.Or(cfg.MaxEntries, defaultMaxFileEntries), func(_, value any) {
+		cache.maxBytes = defaultMaxFileBytes
+		if cfg.MaxSize != nil {
+			cache.maxBytes = int(*cfg.MaxSize)
+		}
+		maxEntries := defaultMaxFileEntries
+		if cfg.MaxEntries != nil {
+			maxEntries = *cfg.MaxEntries
+		}
+		entries, err := simplelru.NewLRU(maxEntries, func(_, value any) {
 			cache.bytes -= len(value.(*cachedFile).content)
 			cache.resident.Update(int64(cache.bytes))
 		})
@@ -207,10 +179,6 @@ func NewInstallationLoader(paths []string, cache *FileReadCache, opts ...Option)
 func (loader Loader) Fresh() *Loader {
 	loader.fresh = true
 	return &loader
-}
-
-func (loader *Loader) ServesCachedFiles() bool {
-	return !loader.fresh && loader.fileReads != nil && loader.fileReads.ttl > 0
 }
 
 func (loader *Loader) readFile(ctx context.Context, client *github.Client, owner, repo, ref, path string, config *Config) ([]byte, bool, error) {
