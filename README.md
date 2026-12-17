@@ -397,8 +397,8 @@ webhooks. Reuse the loader and the installation client across handlers:
 loader := appconfig.NewLoader(paths, appconfig.WithSharedFileReads())
 ```
 
-Only reads on the same loader instance with the same effective client,
-repository, ref and path share a request. This includes remote files and
+Reads share a request when the loader, effective client, repository, ref,
+path, and `WithMaxCacheAge` override match. This includes remote files and
 owner defaults, not repository metadata.
 Each caller gets its own copy of the bytes and can stop waiting independently.
 The shared request times out after one minute. The loader retains no result

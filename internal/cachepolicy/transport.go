@@ -32,8 +32,14 @@ type maxAgeKey struct{}
 type refreshKey struct{}
 type entryKey struct{}
 
+// MaxAge distinguishes an explicit cache bypass from an absent override.
+func MaxAge(ctx context.Context) (time.Duration, bool) {
+	age, ok := ctx.Value(maxAgeKey{}).(time.Duration)
+	return age, ok
+}
+
 func WithMaxAge(ctx context.Context, age time.Duration) context.Context {
-	if current, ok := ctx.Value(maxAgeKey{}).(time.Duration); ok && current <= age {
+	if current, ok := MaxAge(ctx); ok && current <= age {
 		return ctx
 	}
 	return context.WithValue(ctx, maxAgeKey{}, age)
@@ -95,7 +101,7 @@ type requestCache struct {
 }
 
 func (tr *transport) RoundTrip(req *http.Request) (*http.Response, error) {
-	age, override := req.Context().Value(maxAgeKey{}).(time.Duration)
+	age, override := MaxAge(req.Context())
 	if !override || req.Method != http.MethodGet || req.Header.Get("Range") != "" || req.Header.Get("Cache-Control") != "" {
 		return tr.standard.RoundTrip(req)
 	}

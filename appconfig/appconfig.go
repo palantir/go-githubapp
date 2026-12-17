@@ -337,6 +337,9 @@ func (ld *Loader) readFile(ctx context.Context, client *github.Client, owner, re
 	}
 
 	key := fmt.Sprintf("%p:%p:%q:%q:%q:%q", ld, client, owner, repo, ref, path)
+	if age, ok := cachepolicy.MaxAge(ctx); ok {
+		key += fmt.Sprintf(":%d", age)
+	}
 	result := ld.sharedReads.DoChan(key, func() (value any, err error) {
 		// DoChan runs in a separate goroutine. Re-panic in each caller
 		// so its existing recovery handlers can catch the panic.

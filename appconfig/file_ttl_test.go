@@ -15,6 +15,7 @@
 package appconfig
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -247,6 +248,76 @@ func TestConfigRevalidation(test *testing.T) {
 			test.Fatalf("got %d requests, want unconditional GET and one revalidation", calls)
 		}
 	})
+}
+
+func TestSharedFileCachePolicy(test *testing.T) {
+	for _, scenario := range []struct {
+		name     string
+		override *time.Duration
+		fresh    bool
+		want     string
+		wantGETs int64
+	}{
+		{"same policy", nil, false, "cached", 1},
+		{"bypass", new(time.Duration(0)), false, "updated", 2},
+		{"shorter max age", new(time.Second), false, "updated", 2},
+		{"fresh loader", nil, true, "updated", 2},
+	} {
+		test.Run(scenario.name, func(test *testing.T) {
+			synctest.Test(test, func(test *testing.T) {
+				var calls, attempts atomic.Int64
+				transport := ttlClient(test, true, func(req *http.Request) SavedResponse {
+					if calls.Add(1) == 1 {
+						return fileResponse("cached", "max-age=60")
+					}
+					return fileResponse("updated", "max-age=60")
+				}).Client().Transport
+				release := make(chan struct{})
+				client := fileClient(test, func(req *http.Request) (*http.Response, error) {
+					resp, err := transport.RoundTrip(req)
+					if attempts.Add(1) == 2 {
+						// Hold the cache hit until the second caller has started.
+						<-release
+					}
+					return resp, err
+				})
+				loader := NewLoader([]string{"file"}, WithSharedFileReads(), WithFileCacheTTL(30*time.Second))
+				readConfig(test, loader, client, "main", "cached")
+				time.Sleep(5 * time.Second)
+
+				start := func(ctx context.Context, ld *Loader) <-chan string {
+					result := make(chan string, 1)
+					go func() {
+						config, err := ld.LoadConfig(ctx, client, "org", "repo", "main")
+						if err != nil {
+							test.Error(err)
+						}
+						result <- string(config.Content)
+					}()
+					synctest.Wait()
+					return result
+				}
+				first := start(test.Context(), loader)
+				ctx := test.Context()
+				if scenario.override != nil {
+					ctx = githubapp.WithMaxCacheAge(ctx, *scenario.override)
+				}
+				if scenario.fresh {
+					loader = loader.Fresh()
+				}
+				second := start(ctx, loader)
+				close(release)
+				if got := <-first; got != "cached" {
+					test.Errorf("first read: got %q, want cached", got)
+				}
+				if got := <-second; got != scenario.want {
+					test.Errorf("second read: got %q, want %q", got, scenario.want)
+				}
+				checkCount(test, "origin GETs including initial fill", calls.Load(), scenario.wantGETs)
+				checkCount(test, "requests including cache hit", attempts.Load(), scenario.wantGETs+1)
+			})
+		})
+	}
 }
 
 func TestFileCacheScope(test *testing.T) {
