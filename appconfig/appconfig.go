@@ -25,10 +25,11 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/google/go-github/v93/github"
 	"github.com/palantir/go-githubapp/githubapp"
-	"github.com/palantir/go-githubapp/internal/configcache"
+	"github.com/palantir/go-githubapp/internal/cachepolicy"
 	"github.com/rs/zerolog"
 )
 
@@ -68,6 +69,11 @@ type Config struct {
 	Source   string
 	Path     string
 	IsRemote bool
+	entry    *cachepolicy.Entry
+}
+
+func (c Config) Invalidate() {
+	c.entry.Invalidate()
 }
 
 // IsUndefined returns true if the Config's content is empty and there is no
@@ -78,8 +84,9 @@ func (c Config) IsUndefined() bool {
 
 // Loader loads configuration for repositories.
 type Loader struct {
-	paths      []string
-	filePolicy configcache.Policy
+	paths        []string
+	fileCacheTTL time.Duration
+	fresh        bool
 
 	parser       RemoteRefParser
 	defaultRepo  string
@@ -119,7 +126,6 @@ func NewLoader(paths []string, opts ...Option) *Loader {
 // If error is non-nil, the Source and Path fields of the returned Config tell
 // which file LoadConfig was processing when it encountered the error.
 func (ld *Loader) LoadConfig(ctx context.Context, client *github.Client, owner, repo, ref string) (Config, error) {
-	ctx = ld.filePolicy.WithContext(ctx)
 	logger := zerolog.Ctx(ctx)
 
 	c := Config{
@@ -130,17 +136,18 @@ func (ld *Loader) LoadConfig(ctx context.Context, client *github.Client, owner, 
 		c.Path = p
 
 		logger.Debug().Msgf("Trying configuration at %s in %s", c.Path, c.Source)
-		content, exists, err := getFileContents(ctx, client, owner, repo, ref, p)
+		file, err := ld.getFileContents(ctx, client, owner, repo, ref, p)
 		if err != nil {
 			return c, err
 		}
-		if !exists {
+		if file == nil {
 			continue
 		}
+		c.entry = file.entry
 
 		// if remote refs are enabled, see if the file is a remote reference
 		if ld.parser != nil {
-			remote, err := ld.parser(p, content)
+			remote, err := ld.parser(p, file.content)
 			if err != nil {
 				return c, err
 			}
@@ -152,7 +159,7 @@ func (ld *Loader) LoadConfig(ctx context.Context, client *github.Client, owner, 
 
 		// non-remote content found, don't try any other paths
 		logger.Debug().Msgf("Found configuration at %s in %s", c.Path, c.Source)
-		c.Content = content
+		c.Content = file.content
 		return c, nil
 	}
 
@@ -173,7 +180,7 @@ func (ld *Loader) LoadConfig(ctx context.Context, client *github.Client, owner, 
 // clientOwner is the owner of the installation for that client.
 // It determines whether WithPrivateRemotes selects a different installation.
 func (ld *Loader) LoadRemoteRef(ctx context.Context, client *github.Client, clientOwner string, remote RemoteRef) (Config, error) {
-	return ld.loadRemoteConfig(ld.filePolicy.WithContext(ctx), client, clientOwner, remote, Config{})
+	return ld.loadRemoteConfig(ctx, client, clientOwner, remote, Config{})
 }
 
 func (ld *Loader) loadRemoteConfig(ctx context.Context, client *github.Client, sourceOwner string, remote RemoteRef, c Config) (Config, error) {
@@ -214,11 +221,11 @@ func (ld *Loader) loadRemoteConfig(ctx context.Context, client *github.Client, s
 	c.Source = fmt.Sprintf("%s@%s", c.Source, ref)
 
 	logger.Debug().Msgf("Trying remote configuration at %s in %s", c.Path, c.Source)
-	content, exists, err := getFileContents(ctx, client, owner, repo, ref, c.Path)
+	file, err := ld.getFileContents(ctx, client, owner, repo, ref, c.Path)
 	if err != nil {
 		return c, err
 	}
-	if !exists {
+	if file == nil {
 		// Referencing a remote file that does not exist is an error because
 		// this condition is annoying to debug otherwise. From the perspective
 		// of a repository, it appears that the application has a configuration
@@ -226,7 +233,8 @@ func (ld *Loader) loadRemoteConfig(ctx context.Context, client *github.Client, s
 		return c, notFoundErr
 	}
 
-	c.Content = content
+	c.entry = file.entry
+	c.Content = file.content
 	return c, nil
 }
 
@@ -252,17 +260,18 @@ func (ld *Loader) loadDefaultConfig(ctx context.Context, client *github.Client, 
 		c.Path = p
 
 		logger.Debug().Msgf("Trying default configuration at %s in %s", c.Path, c.Source)
-		content, exists, err := getFileContents(ctx, client, owner, r.GetName(), ref, p)
+		file, err := ld.getFileContents(ctx, client, owner, r.GetName(), ref, p)
 		if err != nil {
 			return c, err
 		}
-		if !exists {
+		if file == nil {
 			continue
 		}
+		c.entry = file.entry
 
 		// if remote refs are enabled, see if the file is a remote reference
 		if ld.parser != nil {
-			remote, err := ld.parser(p, content)
+			remote, err := ld.parser(p, file.content)
 			if err != nil {
 				return c, err
 			}
@@ -274,7 +283,7 @@ func (ld *Loader) loadDefaultConfig(ctx context.Context, client *github.Client, 
 
 		// non-remote content found, don't try any other paths
 		logger.Debug().Msgf("Found default configuration at %s in %s", c.Path, c.Source)
-		c.Content = content
+		c.Content = file.content
 		return c, nil
 	}
 
@@ -306,54 +315,65 @@ func (ld *Loader) remoteClient(ctx context.Context, client *github.Client, sourc
 	return remoteClient
 }
 
-// getFileContents returns the content of the file at path on ref in owner/repo
-// if it exists. Returns an empty slice and false if the file does not exist.
-func getFileContents(ctx context.Context, client *github.Client, owner, repo, ref, path string) ([]byte, bool, error) {
+type fileContents struct {
+	content []byte
+	entry   *cachepolicy.Entry
+}
+
+func (ld *Loader) getFileContents(ctx context.Context, client *github.Client, owner, repo, ref, path string) (*fileContents, error) {
 	// GetContents returns encoded content for files < 1MB and a download URL
 	// for files between 1MB and 100MB. It returns an error for files >100MB,
 	// but if an app has a configuration file that large, there are probably
 	// other issues...
-	readCtx, read := configcache.Begin(ctx)
-	var cacheable bool
-	if read != nil {
-		defer func() { read.Finish(cacheable) }()
+	readCtx := ctx
+	if ld.fileCacheTTL > 0 || ld.fresh {
+		readCtx = githubapp.WithMaxCacheAge(ctx, ld.fileCacheTTL)
 	}
-	file, _, _, err := client.Repositories.GetContents(readCtx, owner, repo, path, &github.RepositoryContentGetOptions{
+	if ld.fresh {
+		readCtx = cachepolicy.WithRefresh(readCtx)
+	}
+	file, _, response, err := client.Repositories.GetContents(readCtx, owner, repo, path, &github.RepositoryContentGetOptions{
 		Ref: ref,
 	})
+	var entry *cachepolicy.Entry
+	if response != nil {
+		entry = cachepolicy.FromResponse(response.Response)
+	}
 	if err != nil {
+		entry.Invalidate()
 		if isNotFound(err) {
-			return nil, false, nil
+			return nil, nil
 		}
-		return nil, false, fmt.Errorf("failed to read file: %w", err)
+		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
 
 	// The file will be nil if the path exists but is a directory
 	if file == nil {
-		return nil, false, nil
+		entry.Invalidate()
+		return nil, nil
 	}
 
 	// If decoding the content fails, ignore the error and try the download URL
 	// instead. The most likely error is if the file is larger than 1MB.
 	content, err := file.GetContent()
-	cacheable = err == nil
 	if err == nil {
-		return []byte(content), true, nil
+		return &fileContents{content: []byte(content), entry: entry}, nil
 	}
+	entry.Invalidate()
 
 	downloadURL := file.GetDownloadURL()
 	if downloadURL == "" {
-		return nil, true, errors.New("download url is empty")
+		return nil, errors.New("download url is empty")
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "GET", downloadURL, nil)
 	if err != nil {
-		return nil, true, fmt.Errorf("failed to create download request: %w", err)
+		return nil, fmt.Errorf("failed to create download request: %w", err)
 	}
 
 	res, err := client.Client().Do(req)
 	if err != nil {
-		return nil, true, fmt.Errorf("failed to download file: %w", err)
+		return nil, fmt.Errorf("failed to download file: %w", err)
 	}
 
 	defer func() {
@@ -362,14 +382,14 @@ func getFileContents(ctx context.Context, client *github.Client, owner, repo, re
 	}()
 
 	if res.StatusCode != http.StatusOK {
-		return nil, true, fmt.Errorf("failed to download file: unexpected status code %d", res.StatusCode)
+		return nil, fmt.Errorf("failed to download file: unexpected status code %d", res.StatusCode)
 	}
 
 	b, err := io.ReadAll(res.Body)
 	if err != nil {
-		return nil, true, fmt.Errorf("failed to read file: %w", err)
+		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
-	return b, true, nil
+	return &fileContents{content: b}, nil
 }
 
 func isNotFound(err error) bool {

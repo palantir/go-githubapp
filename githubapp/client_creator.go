@@ -26,7 +26,7 @@ import (
 	"github.com/bradleyfalzon/ghinstallation/v2"
 	"github.com/google/go-github/v93/github"
 	"github.com/gregjones/httpcache"
-	"github.com/palantir/go-githubapp/internal/configcache"
+	"github.com/palantir/go-githubapp/internal/cachepolicy"
 	"github.com/shurcooL/githubv4"
 	"golang.org/x/oauth2"
 )
@@ -165,6 +165,10 @@ func WithClientCaching(alwaysValidate bool, cache func() httpcache.Cache) Client
 	}
 }
 
+func WithMaxCacheAge(ctx context.Context, ttl time.Duration) context.Context {
+	return cachepolicy.WithMaxAge(ctx, ttl)
+}
+
 // WithClientTimeout sets a request timeout for requests made by all created clients.
 func WithClientTimeout(timeout time.Duration) ClientOption {
 	return func(c *clientCreator) {
@@ -194,7 +198,7 @@ func (c *clientCreator) NewAppClient() (*github.Client, error) {
 
 	middleware := []ClientMiddleware{installation}
 	if c.cacheFunc != nil {
-		middleware = append(middleware, cache(c.cacheFunc), cacheControl(c.alwaysValidate))
+		middleware = append(middleware, cache(c.cacheFunc, c.alwaysValidate))
 	}
 
 	client, err := c.newClient(base, middleware, "application", 0)
@@ -231,7 +235,7 @@ func (c *clientCreator) NewInstallationClient(installationID int64) (*github.Cli
 
 	middleware := []ClientMiddleware{installation}
 	if c.cacheFunc != nil {
-		middleware = append(middleware, c.installationCache)
+		middleware = append(middleware, cache(c.cacheFunc, c.alwaysValidate))
 	}
 
 	client, err := c.newClient(base, middleware, fmt.Sprintf("installation: %d", installationID), installationID)
@@ -272,7 +276,7 @@ func (c *clientCreator) NewTokenSourceClient(ts oauth2.TokenSource) (*github.Cli
 
 	middleware := []ClientMiddleware{}
 	if c.cacheFunc != nil {
-		middleware = append(middleware, cache(c.cacheFunc), cacheControl(c.alwaysValidate))
+		middleware = append(middleware, cache(c.cacheFunc, c.alwaysValidate))
 	}
 
 	return c.newClient(tc, middleware, "oauth token", 0)
@@ -380,22 +384,14 @@ func newInstallation(integrationID, installationID int64, privKeyBytes []byte, v
 	return installation, &transportError
 }
 
-func (c *clientCreator) installationCache(next http.RoundTripper) http.RoundTripper {
-	standard := cachedTransport(c.cacheFunc(), cacheControl(c.alwaysValidate)(next))
-	return configcache.NewTransport(standard, next)
-}
-
-func cache(cacheFunc func() httpcache.Cache) ClientMiddleware {
+func cache(cacheFunc func() httpcache.Cache, alwaysValidate bool) ClientMiddleware {
 	return func(next http.RoundTripper) http.RoundTripper {
-		return cachedTransport(cacheFunc(), next)
-	}
-}
-
-func cachedTransport(store httpcache.Cache, next http.RoundTripper) *httpcache.Transport {
-	return &httpcache.Transport{
-		Transport:           noStoreServerErrors(next),
-		Cache:               store,
-		MarkCachedResponses: true,
+		standard := &httpcache.Transport{
+			Transport:           noStoreServerErrors(cacheControl(alwaysValidate)(next)),
+			Cache:               cacheFunc(),
+			MarkCachedResponses: true,
+		}
+		return cachepolicy.NewTransport(standard, next)
 	}
 }
 

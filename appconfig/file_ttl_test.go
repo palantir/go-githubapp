@@ -82,6 +82,113 @@ func readConfig(test *testing.T, loader *Loader, client *github.Client, ref, wan
 	}
 }
 
+func TestInvalidateConfig(test *testing.T) {
+	for _, scenario := range []struct {
+		name    string
+		hit     bool
+		refresh bool
+	}{
+		{name: "first response"},
+		{name: "cache hit", hit: true},
+		{name: "delayed validation after refresh", hit: true, refresh: true},
+	} {
+		test.Run(scenario.name, func(test *testing.T) {
+			calls := 0
+			client := ttlClient(test, true, func(req *http.Request) SavedResponse {
+				calls++
+				if calls == 1 {
+					return fileResponse("bad: [", "max-age=60")
+				}
+				return fileResponse("fixed", "max-age=60")
+			})
+			loader := NewLoader([]string{"file"}, WithFileCacheTTL(time.Minute))
+			config, err := loader.LoadConfig(test.Context(), client, "org", "repo", "main")
+			if err != nil {
+				test.Fatal(err)
+			}
+			if scenario.hit {
+				config, err = loader.LoadConfig(test.Context(), client, "org", "repo", "main")
+				if err != nil {
+					test.Fatal(err)
+				}
+			}
+			if calls != 1 || string(config.Content) != "bad: [" {
+				test.Fatalf("expected the first response, got %q after %d GETs", config.Content, calls)
+			}
+			if scenario.refresh {
+				readConfig(test, loader.Fresh(), client, "main", "fixed")
+			}
+			config.Invalidate()
+			readConfig(test, loader, client, "main", "fixed")
+			config.Invalidate()
+			readConfig(test, loader, client, "main", "fixed")
+			if calls != 2 {
+				test.Fatalf("got %d GETs, want one per version", calls)
+			}
+		})
+	}
+}
+
+func TestInvalidateIdenticalRefresh(test *testing.T) {
+	calls := 0
+	client := ttlClient(test, true, func(req *http.Request) SavedResponse {
+		calls++
+		return fileResponse("unchanged", "max-age=60")
+	})
+	loader := NewLoader([]string{"file"}, WithFileCacheTTL(time.Minute))
+	first, err := loader.LoadConfig(test.Context(), client, "org", "repo", "main")
+	if err != nil {
+		test.Fatal(err)
+	}
+	readConfig(test, loader.Fresh(), client, "main", "unchanged")
+	first.Invalidate()
+	readConfig(test, loader, client, "main", "unchanged")
+	if calls != 2 {
+		test.Fatalf("invalidating an older generation evicted the refresh: %d GETs", calls)
+	}
+}
+
+func TestInvalidateRemoteConfig(test *testing.T) {
+	var local, remote int
+	client := ttlClient(test, true, func(req *http.Request) SavedResponse {
+		if req.URL.Path == "/repos/shared/settings/contents/config.yml" {
+			remote++
+			return fileResponse(fmt.Sprint(remote), "max-age=60")
+		}
+		local++
+		return fileResponse("remote: shared/settings\npath: config.yml\nref: main", "max-age=60")
+	})
+	loader := NewLoader([]string{"file"}, WithFileCacheTTL(time.Minute))
+	config, err := loader.LoadConfig(test.Context(), client, "org", "repo", "main")
+	if err != nil || !config.IsRemote || string(config.Content) != "1" {
+		test.Fatalf("unexpected remote response: %+v, %v", config, err)
+	}
+	config.Invalidate()
+	readConfig(test, loader, client, "main", "2")
+	if local != 1 || remote != 2 {
+		test.Fatalf("got %d pointer and %d remote GETs, want 1 and 2", local, remote)
+	}
+}
+
+func TestInvalidateWithoutTTL(test *testing.T) {
+	Config{}.Invalidate()
+	calls := 0
+	client := ttlClient(test, false, func(req *http.Request) SavedResponse {
+		calls++
+		return fileResponse("ok", "max-age=60")
+	})
+	loader := NewLoader([]string{"file"})
+	config, err := loader.LoadConfig(test.Context(), client, "org", "repo", "main")
+	if err != nil {
+		test.Fatal(err)
+	}
+	config.Invalidate()
+	readConfig(test, loader, client, "main", "ok")
+	if calls != 1 {
+		test.Fatalf("unexpected change to ordinary HTTP caching: %d GETs", calls)
+	}
+}
+
 func TestFileCacheTTL(test *testing.T) {
 	for _, scenario := range []struct {
 		name, control string
@@ -164,6 +271,28 @@ func TestFileCacheScope(test *testing.T) {
 	}
 	if calls != 7 {
 		test.Fatalf("got %d requests, want 7", calls)
+	}
+}
+
+func TestFileCacheDoesNotIncludeDefaultBranchLookup(test *testing.T) {
+	var metadata, files int
+	client := ttlClient(test, true, func(req *http.Request) SavedResponse {
+		if req.URL.Path == "/repos/shared/settings" {
+			metadata++
+			return SavedResponse{Status: http.StatusOK, Headers: map[string]string{"Cache-Control": "max-age=60"}, Body: `{"default_branch":"main"}`}
+		}
+		files++
+		return fileResponse("ok", "max-age=60")
+	})
+	loader := NewLoader([]string{"file"}, WithFileCacheTTL(time.Minute))
+	for range 2 {
+		config, err := loader.LoadRemoteRef(test.Context(), client, "org", RemoteRef{Remote: "shared/settings"})
+		if err != nil || string(config.Content) != "ok" {
+			test.Fatalf("got %q, %v", config.Content, err)
+		}
+	}
+	if metadata != 2 || files != 1 {
+		test.Fatalf("got %d metadata and %d file requests, want 2 and 1", metadata, files)
 	}
 }
 

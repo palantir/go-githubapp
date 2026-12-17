@@ -68,11 +68,11 @@ func WithPrivateRemotes(clientCreator githubapp.ClientCreator, installations git
 
 func WithFileCacheTTL(ttl time.Duration) Option {
 	return func(loader *Loader) {
-		loader.filePolicy.TTL = ttl
+		loader.fileCacheTTL = ttl
 	}
 }
 
 func (loader Loader) Fresh() *Loader {
-	loader.filePolicy.Fresh = true
+	loader.fresh = true
 	return &loader
 }
