@@ -348,6 +348,61 @@ c, err := loader.LoadRemoteRef(ctx, client, clientOwner, appconfig.RemoteRef{
 an earlier load returned a file owned by another organization. Using another
 owner's installation requires `appconfig.WithPrivateRemotes`.
 
+### Optional configuration file reads
+
+For installation-authenticated clients, create one cache per process and pass
+it to `NewInstallationLoader`. Keep using the uncached `NewLoader` for user or
+token clients. Reuse the same client for an installation. The loader does
+not share files across different client instances, API origins, repositories,
+refs or paths. Remote files use the client selected for the remote repository.
+
+```go
+cache, err := appconfig.NewFileReadCache(
+    appconfig.FileReadCacheConfig{Mode: "serve", TTL: 5 * time.Second},
+    30 * time.Second, registry,
+)
+if err != nil {
+    return err
+}
+server.RegisterOnShutdown(cache.Close)
+loader := appconfig.NewInstallationLoader(paths, cache)
+fresh := loader.Fresh()
+```
+
+Use the same loader for `LoadConfig` and any related `LoadRemoteRef` calls.
+For a manual refresh or pre-write check, use `fresh` for the entire resolution.
+It bypasses cached and in-flight reads and invalidates the touched files without
+warming them. If loading, parsing or resolving fails, call `Invalidate` on each
+returned config, including a parent if applicable. This will not remove newer fills.
+
+```go
+config, err := loader.LoadConfig(ctx, client, owner, repo, ref)
+if err != nil {
+    config.Invalidate()
+    return err
+}
+if !config.IsUndefined() {
+    if err := parse(config.Content); err != nil {
+        config.Invalidate()
+        return err
+    }
+}
+```
+
+- `off` (default): Read files without sharing or caching.
+- `coalesce`: Share in-flight reads. Callers can stop waiting independently.
+  Shared reads time out after one minute or stop on shutdown.
+- `serve`: Also cache successful reads for a fixed TTL. Edits, deletions and
+  access changes may not be visible until expiry.
+
+In `serve` mode, `MaxEntries` and `MaxSize` default to 512 files and 8 MiB of
+decoded content per cache. The cache evicts least recently used files first
+and returns oversized files without caching them. In YAML, omit `max_entries`
+and `max_size` for defaults or set positive values.
+
+`config_reads` tracks file reads, not HTTP requests. Each hit or join avoids
+a separate fetch.
+
 ## OAuth2
 
 The `oauth2` package provides an `http.Handler` implementation that simplifies
