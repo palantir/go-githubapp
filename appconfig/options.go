@@ -21,6 +21,9 @@ import (
 
 type Option func(*Loader)
 
+// WithSharedFileReads shares concurrent reads of the same file across callers
+// using the same loader and GitHub client. The loader retains no results after
+// the read completes.
 func WithSharedFileReads() Option {
 	return func(loader *Loader) {
 		loader.sharedReads = new(singleflight.Group)

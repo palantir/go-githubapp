@@ -321,8 +321,10 @@ func (ld *Loader) readFile(ctx context.Context, client *github.Client, owner, re
 		return nil, false, err
 	}
 
-	key := fmt.Sprintf("%p:%p:%q:%q:%q:%q:%q", ld, client, client.BaseURL(), owner, repo, ref, path)
+	key := fmt.Sprintf("%p:%p:%q:%q:%q:%q", ld, client, owner, repo, ref, path)
 	result := ld.sharedReads.DoChan(key, func() (value any, err error) {
+		// DoChan runs in a separate goroutine. Re-panic in each caller
+		// so its existing recovery handlers can catch the panic.
 		defer func() {
 			if failure := recover(); failure != nil {
 				value = fileReadResult{panicValue: failure}
@@ -344,7 +346,10 @@ func (ld *Loader) readFile(ctx context.Context, client *github.Client, owner, re
 		if read.panicValue != nil {
 			panic(read.panicValue)
 		}
-		return bytes.Clone(read.content), read.exists, response.Err
+		if response.Shared {
+			read.content = bytes.Clone(read.content)
+		}
+		return read.content, read.exists, response.Err
 	}
 }
 
