@@ -211,49 +211,45 @@ baseHandler, err := githubapp.NewDefaultCachingClientCreator(
 )
 ```
 
-### Per-request cache freshness
+### Per-request caching
 
-With HTTP caching enabled, `githubapp.WithMaxCacheAge` lets selected REST GETs
-reuse fresh responses even when `WithClientCaching(true, ...)` normally forces
-revalidation. Pass the derived context only to the calls you want to change:
+With HTTP caching enabled, `githubapp.WithMaxCacheAge` lets REST GETs using
+the returned context reuse fresh responses even when `alwaysValidate` is enabled.
 
 ```go
 readCtx := githubapp.WithMaxCacheAge(ctx, 30*time.Second)
 repo, _, err := client.Repositories.Get(readCtx, owner, name)
 ```
 
-The shorter of GitHub's `max-age` and the requested limit applies, rounded down
-to whole seconds. Nested limits can only shorten the window. Values below one
-second bypass the cache. Missing or zero `max-age` requires revalidation;
-`no-cache` and `no-store` still apply. Ordinary requests and other age limits
-use separate keys in the same HTTP cache, sharing capacity and eviction policy.
-Non-GET requests, range requests, and requests with an explicit
-`Cache-Control` header keep their usual behavior.
+- The shorter of GitHub's `max-age` and the requested TTL applies, rounded down
+  to whole seconds. Nested limits can only shorten it.
+- TTLs below one second bypass the cache. Missing or zero `max-age` requires
+  revalidation. `no-cache` and `no-store` still apply.
+- Ordinary requests and different TTLs use separate keys but share the HTTP
+  cache's capacity and eviction policy.
+- Non-GET requests, range requests, and requests with an explicit
+  `Cache-Control` header are unaffected.
 
-### Configuration file freshness
+### Configuration file caching
 
-Use `appconfig.WithFileCacheTTL` to apply the same override only to file reads:
+Use `appconfig.WithFileCacheTTL` to apply the same override only to local,
+owner-default, and remote configuration file reads.
 
 ```go
 loader := appconfig.NewLoader(paths, appconfig.WithFileCacheTTL(30*time.Second))
 config, err := loader.LoadConfig(ctx, client, owner, repo, ref)
 ```
 
-The loader sets the override for local, owner-default and remote contents
-requests, not metadata or separate downloads. It discards missing files,
-directories and failed decodes. Omitting the option or setting a nonpositive
-file TTL leaves the client's normal policy unchanged.
+Metadata requests and separate downloads are unaffected. Missing files,
+directories, and failed decodes are not cached. Omitting the option or
+setting a nonpositive file TTL preserves existing behavior.
 
-Edits and deletions may be invisible until expiry. Use `loader.Fresh()` for
-the whole resolution to bypass and refresh the corresponding config entries.
-This requires a client with `githubapp.WithClientCaching` enabled.
+Edits and deletions may not be visible until expiry.
 
-If the application rejects a file during parsing or validation, call
-`config.Invalidate()` on the returned `appconfig.Config`. The next read can
-fetch a correction immediately. This only evicts the version that was read,
-not a newer response or a valid pointer to a remote file. For a separately
-loaded parent, invalidate the parent config itself. Without a cached entry,
-`Invalidate` does nothing.
+- Use `loader.Fresh()` throughout resolution to bypass and refresh cached files.
+- Call `config.Invalidate()` after parsing or validation fails. It evicts only
+  the version read, not newer responses or valid remote pointers. For a
+  separately loaded parent, call it on the parent config.
 
 ## Metrics
 
