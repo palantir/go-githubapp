@@ -360,7 +360,10 @@ loader := appconfig.NewLoader(paths, appconfig.WithSharedFileReads())
 Only reads on the same loader instance with the same effective client,
 repository, ref and path share a request. This includes remote files and
 owner defaults, not repository metadata.
+
 Each caller gets its own copy of the bytes and can stop waiting independently.
+Callers joining an in-flight read may miss changes made between the start of
+that read and their own request.
 The shared request times out after one minute. The loader retains no result
 after completion, including errors and missing files. HTTP caching is unchanged.
 

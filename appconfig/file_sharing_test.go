@@ -57,13 +57,12 @@ func checkCount(test *testing.T, name string, got, want int64) {
 	}
 }
 
-func checkFile(test *testing.T, loader *Loader, client *github.Client, ref, want string) Config {
+func checkFile(test *testing.T, loader *Loader, client *github.Client, ref, want string) {
 	test.Helper()
 	config, err := loader.LoadConfig(test.Context(), client, "org", "repo", ref)
 	if err != nil || string(config.Content) != want {
 		test.Fatalf("read %q: got %q, %v; want %q", ref, config.Content, err, want)
 	}
-	return config
 }
 
 func TestShareOverlappingReads(test *testing.T) {
@@ -217,6 +216,15 @@ func TestFileReadCancellation(test *testing.T) {
 			}()
 			return result
 		}
+
+		canceled, cancel := context.WithCancel(test.Context())
+		cancel()
+		if err := <-start(canceled); !errors.Is(err, context.Canceled) {
+			test.Errorf("already canceled: got %v, want context canceled", err)
+		}
+		synctest.Wait()
+		checkCount(test, "HTTP requests before starting a live read", calls.Load(), 0)
+
 		leader, cancelLeader := context.WithCancel(test.Context())
 		waiter, cancelWaiter := context.WithCancel(test.Context())
 		first := start(leader)
