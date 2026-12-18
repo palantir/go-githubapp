@@ -75,14 +75,6 @@ func fileResponse(value, control string) SavedResponse {
 		Body: fmt.Sprintf(`{"type":"file","encoding":"base64","content":%q}`, base64.StdEncoding.EncodeToString([]byte(value)))}
 }
 
-func readConfig(test *testing.T, loader *Loader, client *github.Client, ref, want string) {
-	test.Helper()
-	config, err := loader.LoadConfig(test.Context(), client, "org", "repo", ref)
-	if err != nil || string(config.Content) != want {
-		test.Fatalf("read %q: got %q, %v; want %q", ref, config.Content, err, want)
-	}
-}
-
 func TestInvalidateConfig(test *testing.T) {
 	for _, scenario := range []struct {
 		name    string
@@ -117,12 +109,12 @@ func TestInvalidateConfig(test *testing.T) {
 				test.Fatalf("expected the first response, got %q after %d GETs", config.Content, calls)
 			}
 			if scenario.refresh {
-				readConfig(test, loader.Fresh(), client, "main", "fixed")
+				checkFile(test, loader.Fresh(), client, "main", "fixed")
 			}
 			config.Invalidate()
-			readConfig(test, loader, client, "main", "fixed")
+			checkFile(test, loader, client, "main", "fixed")
 			config.Invalidate()
-			readConfig(test, loader, client, "main", "fixed")
+			checkFile(test, loader, client, "main", "fixed")
 			if calls != 2 {
 				test.Fatalf("got %d GETs, want one per version", calls)
 			}
@@ -141,9 +133,9 @@ func TestInvalidateIdenticalRefresh(test *testing.T) {
 	if err != nil {
 		test.Fatal(err)
 	}
-	readConfig(test, loader.Fresh(), client, "main", "unchanged")
+	checkFile(test, loader.Fresh(), client, "main", "unchanged")
 	first.Invalidate()
-	readConfig(test, loader, client, "main", "unchanged")
+	checkFile(test, loader, client, "main", "unchanged")
 	if calls != 2 {
 		test.Fatalf("invalidating an older generation evicted the refresh: %d GETs", calls)
 	}
@@ -165,7 +157,7 @@ func TestInvalidateRemoteConfig(test *testing.T) {
 		test.Fatalf("unexpected remote response: %+v, %v", config, err)
 	}
 	config.Invalidate()
-	readConfig(test, loader, client, "main", "2")
+	checkFile(test, loader, client, "main", "2")
 	if local != 1 || remote != 2 {
 		test.Fatalf("got %d pointer and %d remote GETs, want 1 and 2", local, remote)
 	}
@@ -184,7 +176,7 @@ func TestInvalidateWithoutTTL(test *testing.T) {
 		test.Fatal(err)
 	}
 	config.Invalidate()
-	readConfig(test, loader, client, "main", "ok")
+	checkFile(test, loader, client, "main", "ok")
 	if calls != 1 {
 		test.Fatalf("unexpected change to ordinary HTTP caching: %d GETs", calls)
 	}
@@ -215,9 +207,9 @@ func TestFileCacheTTL(test *testing.T) {
 					return fileResponse("ok", scenario.control)
 				})
 				loader := NewLoader([]string{"file"}, WithFileCacheTTL(scenario.ttl))
-				readConfig(test, loader, client, "main", "ok")
+				checkFile(test, loader, client, "main", "ok")
 				time.Sleep(scenario.elapsed)
-				readConfig(test, loader, client, "main", "ok")
+				checkFile(test, loader, client, "main", "ok")
 				if calls != scenario.wantRequests {
 					test.Fatalf("got %d HTTP requests, want %d", calls, scenario.wantRequests)
 				}
@@ -242,7 +234,7 @@ func TestConfigRevalidation(test *testing.T) {
 		loader := NewLoader([]string{"file"}, WithFileCacheTTL(5*time.Second))
 		for _, delay := range []time.Duration{0, 4 * time.Second, time.Second, time.Second} {
 			time.Sleep(delay)
-			readConfig(test, loader, client, "main", "original")
+			checkFile(test, loader, client, "main", "original")
 		}
 		if calls != 2 {
 			test.Fatalf("got %d requests, want unconditional GET and one revalidation", calls)
@@ -282,7 +274,7 @@ func TestSharedFileCachePolicy(test *testing.T) {
 					return resp, err
 				})
 				loader := NewLoader([]string{"file"}, WithSharedFileReads(), WithFileCacheTTL(30*time.Second))
-				readConfig(test, loader, client, "main", "cached")
+				checkFile(test, loader, client, "main", "cached")
 				time.Sleep(5 * time.Second)
 
 				start := func(ctx context.Context, ld *Loader) <-chan string {
@@ -328,13 +320,13 @@ func TestFileCacheScope(test *testing.T) {
 	})
 	loader := NewLoader([]string{"file"}, WithFileCacheTTL(time.Minute))
 	regular := NewLoader([]string{"file"})
-	readConfig(test, loader, client, "main", "1")
-	readConfig(test, loader, client, "other", "2")
-	readConfig(test, regular, client, "main", "3")
-	readConfig(test, regular, client, "main", "4")
-	readConfig(test, loader, client, "main", "1")
-	readConfig(test, loader.Fresh(), client, "main", "5")
-	readConfig(test, loader, client, "main", "5")
+	checkFile(test, loader, client, "main", "1")
+	checkFile(test, loader, client, "other", "2")
+	checkFile(test, regular, client, "main", "3")
+	checkFile(test, regular, client, "main", "4")
+	checkFile(test, loader, client, "main", "1")
+	checkFile(test, loader.Fresh(), client, "main", "5")
+	checkFile(test, loader, client, "main", "5")
 	for range 2 {
 		if _, _, err := client.PullRequests.Get(test.Context(), "org", "repo", 1); err != nil {
 			test.Fatal(err)
@@ -394,8 +386,8 @@ func TestFileCacheSkipsFailures(test *testing.T) {
 			if (err != nil) != scenario.wantError || err == nil && !config.IsUndefined() {
 				test.Fatalf("unexpected config or error: %+v, %v", config, err)
 			}
-			readConfig(test, loader, client, "main", "fixed")
-			readConfig(test, loader, client, "main", "fixed")
+			checkFile(test, loader, client, "main", "fixed")
+			checkFile(test, loader, client, "main", "fixed")
 			if calls != 2 {
 				test.Fatalf("got %d requests, want 2", calls)
 			}
@@ -456,12 +448,12 @@ func TestFreshConfigDoesNotAcceptLateFill(test *testing.T) {
 		result <- err
 	}()
 	<-started
-	readConfig(test, loader.Fresh(), client, "main", "new")
+	checkFile(test, loader.Fresh(), client, "main", "new")
 	close(release)
 	if err := <-result; err != nil {
 		test.Fatal(err)
 	}
-	readConfig(test, loader, client, "main", "new")
+	checkFile(test, loader, client, "main", "new")
 	if calls.Load() != 2 {
 		test.Fatalf("got %d requests, want 2", calls.Load())
 	}
@@ -474,8 +466,8 @@ func TestFreshConfigSkipsWarmHTTPResponse(test *testing.T) {
 		return fileResponse(fmt.Sprint(calls), "max-age=60")
 	})
 	loader := NewLoader([]string{"file"}, WithFileCacheTTL(time.Minute))
-	readConfig(test, loader, client, "main", "1")
-	readConfig(test, loader, client, "main", "1")
-	readConfig(test, loader.Fresh(), client, "main", "2")
-	readConfig(test, loader, client, "main", "2")
+	checkFile(test, loader, client, "main", "1")
+	checkFile(test, loader, client, "main", "1")
+	checkFile(test, loader.Fresh(), client, "main", "2")
+	checkFile(test, loader, client, "main", "2")
 }
