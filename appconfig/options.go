@@ -15,6 +15,8 @@
 package appconfig
 
 import (
+	"time"
+
 	"github.com/palantir/go-githubapp/githubapp"
 	"golang.org/x/sync/singleflight"
 )
@@ -72,4 +74,15 @@ func WithPrivateRemotes(clientCreator githubapp.ClientCreator, installations git
 		ld.clientCreator = clientCreator
 		ld.installations = installations
 	}
+}
+
+func WithFileCacheTTL(ttl time.Duration) Option {
+	return func(loader *Loader) {
+		loader.fileCacheTTL = ttl
+	}
+}
+
+func (loader Loader) Fresh() *Loader {
+	loader.fresh = true
+	return &loader
 }
