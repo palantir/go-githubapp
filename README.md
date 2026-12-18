@@ -348,6 +348,25 @@ c, err := loader.LoadRemoteRef(ctx, client, clientOwner, appconfig.RemoteRef{
 an earlier load returned a file owned by another organization. Using another
 owner's installation requires `appconfig.WithPrivateRemotes`.
 
+### Sharing concurrent configuration reads
+
+Use `appconfig.WithSharedFileReads()` to share overlapping file reads across
+webhooks. Reuse the loader and the installation client across handlers:
+
+```go
+loader := appconfig.NewLoader(paths, appconfig.WithSharedFileReads())
+```
+
+Only reads on the same loader instance with the same effective client,
+repository, ref and path share a request. This includes remote files and
+owner defaults, not repository metadata.
+
+Each caller gets its own copy of the bytes and can stop waiting independently.
+Callers joining an in-flight read may miss changes made between the start of
+that read and their own request.
+The shared request times out after one minute. The loader retains no result
+after completion, including errors and missing files. HTTP caching is unchanged.
+
 ## OAuth2
 
 The `oauth2` package provides an `http.Handler` implementation that simplifies
