@@ -24,7 +24,7 @@ import (
 	"time"
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
-	"github.com/google/go-github/v93/github"
+	"github.com/google/go-github/v94/github"
 	"github.com/gregjones/httpcache"
 	"github.com/shurcooL/githubv4"
 	"golang.org/x/oauth2"
@@ -311,7 +311,8 @@ func (c *clientCreator) newClient(base *http.Client, middleware []ClientMiddlewa
 	})
 
 	client, err := github.NewClient(
-		github.WithHTTPClient(base),
+		github.WithTransport(base.Transport),
+		github.WithTimeout(base.Timeout),
 		github.WithURLs(&c.v3BaseURL, nil),
 		github.WithUserAgent(makeUserAgent(c.userAgent, details)),
 	)
