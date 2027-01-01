@@ -18,11 +18,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"net/http"
 	"path/filepath"
 	"testing"
 
-	"github.com/google/go-github/v93/github"
+	"github.com/google/go-github/v94/github"
 	"github.com/palantir/go-githubapp/githubapp"
 )
 
@@ -247,7 +246,7 @@ func TestLoadRemoteRef(t *testing.T) {
 
 func TestLoadConfigWithPrivateRemotes(t *testing.T) {
 	newClient := func(rp *ResponsePlayer) *github.Client {
-		client, _ := github.NewClient(github.WithHTTPClient(&http.Client{Transport: rp}))
+		client, _ := github.NewClient(github.WithTransport(rp))
 		return client
 	}
 	localRules := func(includeRemote bool) *ResponsePlayer {
@@ -354,6 +353,6 @@ func makeTestClient() *github.Client {
 	} {
 		rp.AddRule(ExactPathMatcher(route), filepath.Join("testdata", f))
 	}
-	client, _ := github.NewClient(github.WithHTTPClient(&http.Client{Transport: rp}))
+	client, _ := github.NewClient(github.WithTransport(rp))
 	return client
 }
